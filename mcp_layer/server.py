@@ -23,10 +23,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 def create_mcp_server() -> FastMCP:
     """Create the stdio server and its single shared database toolchain."""
-    database_path = os.getenv(
-        "DATABASE_PATH",
-        str(PROJECT_ROOT / "database" / "northwind.db"),
-    )
+    configured_database_path = Path(
+        os.getenv(
+            "DATABASE_PATH",
+            str(PROJECT_ROOT / "data" / "northwind.db"),
+        )
+    ).expanduser()
+    if not configured_database_path.is_absolute():
+        configured_database_path = PROJECT_ROOT / configured_database_path
+    database_path = configured_database_path.resolve()
     try:
         maximum_result_rows = int(
             os.getenv("MAXIMUM_RESULT_ROWS", "1000")

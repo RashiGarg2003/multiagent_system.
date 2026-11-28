@@ -19,7 +19,8 @@ import sqlite3
 from pathlib import Path
 
 
-DATABASE_PATH = Path(__file__).resolve().parent / "northwind.db"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATABASE_PATH = PROJECT_ROOT / "data" / "northwind.db"
 
 
 def quote_identifier(identifier: str) -> str:

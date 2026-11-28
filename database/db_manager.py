@@ -26,7 +26,9 @@ from typing import Any, Optional
 
 
 DEFAULT_DATABASE_PATH = (
-    Path(__file__).resolve().parent / "northwind.db"
+    Path(__file__).resolve().parent.parent
+    / "data"
+    / "northwind.db"
 )
 
 
@@ -64,7 +66,7 @@ class DatabaseManager:
         Args:
             database_path:
                 Path to the SQLite database file. If omitted,
-                database/northwind.db is used.
+                data/northwind.db is used.
 
             max_rows:
                 Maximum number of rows returned by one query.
@@ -76,7 +78,13 @@ class DatabaseManager:
         if database_path is None:
             self.database_path = DEFAULT_DATABASE_PATH
         else:
-            self.database_path = Path(database_path).resolve()
+            configured_path = Path(database_path).expanduser()
+            if not configured_path.is_absolute():
+                configured_path = (
+                    Path(__file__).resolve().parent.parent
+                    / configured_path
+                )
+            self.database_path = configured_path.resolve()
 
         if max_rows < 1:
             raise ValueError(

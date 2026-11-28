@@ -9,3 +9,6 @@ requests>=2.32,<3
 sqlglot>=26,<31
 streamlit>=1.40,<2
 uvicorn[standard]>=0.34,<1
+argon2-cffi>=23.1,<26
+PyJWT>=2.10,<3
+reportlab>=4.2,<5

@@ -50,6 +50,62 @@ from pydantic import (
 )
 
 
+class APISchema(BaseModel):
+    """Strict public API schema base."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+        validate_assignment=True,
+    )
+
+
+class LoginRequest(APISchema):
+    username_or_email: str = Field(
+        min_length=1,
+        max_length=320,
+    )
+    password: str = Field(
+        min_length=1,
+        max_length=1024,
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=False,
+    )
+
+
+class AuthenticatedUserResponse(APISchema):
+    user_id: str
+    username: str
+    email: str
+
+
+class LoginResponse(APISchema):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int
+    user: AuthenticatedUserResponse
+
+
+class HistorySummaryResponse(APISchema):
+    history_id: str
+    thread_id: Optional[str] = None
+    question: str
+    status: str
+    updated_at: str
+
+
+class HistoryListResponse(APISchema):
+    items: list[HistorySummaryResponse]
+
+
+class HistoryRecordResponse(HistorySummaryResponse):
+    created_at: str
+    response: dict[str, Any]
+
+
 # ---------------------------------------------------------------------
 # Shared API literals
 # ---------------------------------------------------------------------
@@ -94,21 +150,6 @@ EvaluationDecisionValue = Literal[
 # ---------------------------------------------------------------------
 # Shared base schema
 # ---------------------------------------------------------------------
-
-class APISchema(BaseModel):
-    """
-    Base model for all API request and response schemas.
-
-    Unknown fields are rejected so clients cannot silently send or
-    receive unsupported properties.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-        str_strip_whitespace=True,
-        validate_assignment=True,
-    )
-
 
 # ---------------------------------------------------------------------
 # Analytics request
@@ -1015,6 +1056,14 @@ class AnalyticsQueryResponse(APISchema):
         ),
     )
 
+    generated_sql: Optional[str] = Field(
+        default=None,
+        description=(
+            "Final validated and executed read-only SQL. Present only "
+            "for completed analyses."
+        ),
+    )
+
     business_summary: Optional[str] = Field(
         default=None,
         description=(
@@ -1096,6 +1145,15 @@ class AnalyticsQueryResponse(APISchema):
         Ensure response content agrees with the final workflow status.
         """
 
+        if (
+            self.status != "completed"
+            and self.technical_details is not None
+            and self.technical_details.generated_sql is not None
+        ):
+            raise ValueError(
+                "Non-completed responses cannot expose SQL."
+            )
+
         controlled_security_statuses = {
             "security_blocked",
             "security_review_required",
@@ -1165,6 +1223,10 @@ class AnalyticsQueryResponse(APISchema):
             self.status
             == "clarification_required"
         ):
+            if self.generated_sql is not None:
+                raise ValueError(
+                    "A clarification response cannot expose SQL."
+                )
             if not self.clarification_required:
                 raise ValueError(
                     "clarification_required must be "
@@ -1202,6 +1264,10 @@ class AnalyticsQueryResponse(APISchema):
         elif self.status in (
             controlled_security_statuses
         ):
+            if self.generated_sql is not None:
+                raise ValueError(
+                    "Blocked or review-required responses cannot expose SQL."
+                )
             if self.security is None:
                 raise ValueError(
                     "security metadata is required "
@@ -1317,6 +1383,10 @@ class AnalyticsQueryResponse(APISchema):
         # -------------------------------------------------------------
 
         elif self.status == "failed":
+            if self.generated_sql is not None:
+                raise ValueError(
+                    "A failed response cannot expose SQL."
+                )
             if self.error is None:
                 raise ValueError(
                     "error is required when "

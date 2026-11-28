@@ -31,10 +31,12 @@ Or with pytest:
 """
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -51,6 +53,10 @@ from langgraph.types import Command
 
 from api.dependencies import (
     AppServices,
+)
+from api.auth import (
+    AuthenticatedUser,
+    require_current_user,
 )
 from api.main import (
     app,
@@ -860,6 +866,24 @@ class FastAPIBackendTests(
         app.dependency_overrides[
             get_application_services
         ] = lambda: self.services
+        app.dependency_overrides[
+            require_current_user
+        ] = lambda: AuthenticatedUser(
+            user_id="test-user",
+            username="test-user",
+            email="test@example.com",
+        )
+        self.auth_directory = tempfile.TemporaryDirectory()
+        self.settings_patch = patch(
+            "api.main.get_settings",
+            return_value=SimpleNamespace(
+                auth_database_path=(
+                    Path(self.auth_directory.name)
+                    / "auth.sqlite3"
+                )
+            ),
+        )
+        self.settings_patch.start()
 
         # TestClient is intentionally not used as a context manager.
         # This prevents the real lifespan initializer from starting
@@ -876,6 +900,8 @@ class FastAPIBackendTests(
         app.dependency_overrides.clear()
 
         self.client.close()
+        self.settings_patch.stop()
+        self.auth_directory.cleanup()
 
     def test_health_endpoint(
         self,
@@ -1020,6 +1046,7 @@ class FastAPIBackendTests(
             payload["status"],
             "completed",
         )
+        self.assertIn("SELECT", payload["generated_sql"].upper())
         self.assertTrue(payload["execution_trace"])
         self.assertEqual(
             payload["execution_trace"][0]["stage"],

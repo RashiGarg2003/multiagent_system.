@@ -36,11 +36,14 @@ class InternalMCPClient:
         maximum_result_rows: int = 1000,
         startup_timeout_seconds: float = 30.0,
     ) -> None:
-        self.database_path = (
-            Path(database_path).resolve()
+        configured_path = (
+            Path(database_path).expanduser()
             if database_path is not None
-            else PROJECT_ROOT / "database" / "northwind.db"
+            else PROJECT_ROOT / "data" / "northwind.db"
         )
+        if not configured_path.is_absolute():
+            configured_path = PROJECT_ROOT / configured_path
+        self.database_path = configured_path.resolve()
         self.maximum_result_rows = maximum_result_rows
         self.startup_timeout_seconds = startup_timeout_seconds
         self._loop: asyncio.AbstractEventLoop | None = None

@@ -38,6 +38,7 @@ Streamlit does not directly access:
 import json
 import os
 from typing import Any
+from urllib.parse import quote
 
 import pandas as pd
 import plotly.express as px
@@ -49,6 +50,7 @@ from models.schemas import (
     QueryExecutionResult,
 )
 from tools.chart_tool import ChartTool
+from utils.report_export import build_pdf_report
 
 # =========================================================
 # Result table and visualization helpers
@@ -466,6 +468,8 @@ FASTAPI_BASE_URL = os.getenv(
 ANALYTICS_ENDPOINT = (
     f"{FASTAPI_BASE_URL}/api/v1/analytics/query"
 )
+LOGIN_ENDPOINT = f"{FASTAPI_BASE_URL}/api/v1/auth/login"
+HISTORY_ENDPOINT = f"{FASTAPI_BASE_URL}/api/v1/history"
 
 HEALTH_ENDPOINT = (
     f"{FASTAPI_BASE_URL}/health"
@@ -534,6 +538,10 @@ def initialize_session_state() -> None:
         "api_error": None,
         "last_question": "",
         "include_technical_details": False,
+        "access_token": None,
+        "signed_in_user": None,
+        "history_items": [],
+        "selected_history_id": None,
     }
 
     for key, value in defaults.items():
@@ -544,6 +552,60 @@ def initialize_session_state() -> None:
 # ---------------------------------------------------------------------
 # FastAPI client functions
 # ---------------------------------------------------------------------
+
+class AuthenticationExpiredError(RuntimeError):
+    """Raised when the API no longer accepts the session's access token."""
+
+
+def _request_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/json",
+    }
+    token = st.session_state.get("access_token")
+    if isinstance(token, str) and token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _handle_api_auth_error(response: requests.Response) -> None:
+    if response.status_code == 401:
+        st.session_state["access_token"] = None
+        st.session_state["signed_in_user"] = None
+        st.session_state["api_response"] = None
+        raise AuthenticationExpiredError(
+            "Your session expired. Please sign in again."
+        )
+
+
+def authenticate(
+    username_or_email: str,
+    password: str,
+) -> dict[str, Any]:
+    response = requests.post(
+        LOGIN_ENDPOINT,
+        json={
+            "username_or_email": username_or_email,
+            "password": password,
+        },
+        timeout=API_CONNECTION_TIMEOUT_SECONDS,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+    )
+    if response.status_code == 401:
+        raise ValueError("Username/email or password is incorrect.")
+    if response.status_code >= 400:
+        raise RuntimeError("Sign-in could not be completed.")
+    payload = response.json()
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("access_token"), str)
+        or not isinstance(payload.get("user"), dict)
+    ):
+        raise RuntimeError("The sign-in response was invalid.")
+    return payload
+
 
 def api_get(
     endpoint: str,
@@ -559,9 +621,7 @@ def api_get(
         response = requests.get(
             endpoint,
             timeout=timeout_seconds,
-            headers={
-                "Accept": "application/json",
-            },
+            headers=_request_headers(),
         )
 
     except requests.ConnectionError as exc:
@@ -575,6 +635,7 @@ def api_get(
             "The FastAPI request timed out."
         ) from exc
 
+    _handle_api_auth_error(response)
     response.raise_for_status()
 
     return response.json()
@@ -658,7 +719,7 @@ def submit_analytics_question(
                 API_WORKFLOW_TIMEOUT_SECONDS
             ),
             headers={
-                "Accept": "application/json",
+                **_request_headers(),
                 "Content-Type": (
                     "application/json"
                 ),
@@ -679,6 +740,7 @@ def submit_analytics_question(
             f"{API_WORKFLOW_TIMEOUT_SECONDS} seconds."
         ) from exc
 
+    _handle_api_auth_error(response)
     if response.status_code == 422:
         raise ValueError(
             "The request could not be validated. Check the question "
@@ -1442,7 +1504,6 @@ def display_technical_details(
             [
                 "Intent",
                 "Plan",
-                "Generated SQL",
             ]
         )
 
@@ -1455,12 +1516,6 @@ def display_technical_details(
             display_plan_details(
                 technical_details
             )
-
-        with tabs[2]:
-            display_sql_details(
-                technical_details
-            )
-
 
 def display_execution_trace(
     api_response: dict[str, Any],
@@ -1618,6 +1673,19 @@ def display_completed_response(
         api_response
     )
 
+    generated_sql = api_response.get("generated_sql")
+    if isinstance(generated_sql, str) and generated_sql.strip():
+        with st.expander("Generated SQL", expanded=False):
+            st.code(generated_sql, language="sql")
+
+    st.download_button(
+        "Download Complete Report",
+        data=build_pdf_report(api_response),
+        file_name="analytics-report.pdf",
+        mime="application/pdf",
+        use_container_width=True,
+    )
+
     display_technical_details(
         api_response
     )
@@ -1716,6 +1784,8 @@ def display_clarification_response(
 
                     st.rerun()
 
+                except AuthenticationExpiredError:
+                    st.rerun()
                 except Exception:
                     st.session_state[
                         "api_error"
@@ -1910,223 +1980,140 @@ def display_api_response(
 # Sidebar
 # ---------------------------------------------------------------------
 
-def display_sidebar() -> bool:
-    """
-    Display FastAPI backend status.
+def logout() -> None:
+    for key in (
+        "access_token",
+        "signed_in_user",
+        "api_response",
+        "api_error",
+        "last_question",
+        "history_items",
+        "selected_history_id",
+    ):
+        st.session_state[key] = None
+    st.rerun()
 
-    Returns:
-        True when the backend reports ready.
-    """
 
+def start_new_chat() -> None:
+    st.session_state["api_response"] = None
+    st.session_state["api_error"] = None
+    st.session_state["last_question"] = ""
+    st.session_state["selected_history_id"] = None
+    st.rerun()
+
+
+def display_sidebar() -> None:
     with st.sidebar:
-        st.header(
-            "Backend Status"
-        )
+        user = st.session_state.get("signed_in_user")
+        st.header("Analytics")
+        if isinstance(user, dict):
+            st.caption(f"Signed in as {user.get('email', user.get('username', 'user'))}")
 
-        backend_ready = False
+        if st.button("New chat", use_container_width=True):
+            start_new_chat()
 
-        try:
-            health_payload = (
-                check_backend_health()
-            )
-
-            if (
-                health_payload.get(
-                    "status"
-                )
-                == "healthy"
-            ):
-                st.success(
-                    "FastAPI is running"
-                )
-
-            else:
-                st.warning(
-                    "FastAPI returned an "
-                    "unexpected health status"
-                )
-
-        except Exception:
-            st.error(
-                "FastAPI is unavailable"
-            )
-
-            st.caption("Check that the local backend is running.")
-
-            st.code(
-                "python -m uvicorn "
-                "api.main:app --host "
-                "127.0.0.1 --port 8000",
-                language="powershell",
-            )
-
-            return False
-
-        try:
-            readiness_payload = (
-                check_backend_readiness()
-            )
-
-            backend_ready = (
-                readiness_payload.get(
-                    "status"
-                )
-                == "ready"
-            )
-
-            st.subheader(
-                "Dependencies"
-            )
-
-            for component in (
-                readiness_payload.get(
-                    "components",
-                    [],
-                )
-            ):
-                if not isinstance(
-                    component,
-                    dict,
-                ):
-                    continue
-
-                name = component.get(
-                    "component",
-                    "component",
-                )
-
-                ready = component.get(
-                    "ready",
-                    False,
-                )
-
-                message = component.get(
-                    "message",
-                    "",
-                )
-
-                if ready:
-                    st.markdown(
-                        f"✅ **{name}**"
-                    )
-
-                else:
-                    st.markdown(
-                        f"❌ **{name}**"
-                    )
-
-                st.caption(message)
-
-        except Exception:
-            st.error(
-                "Backend readiness check failed"
-            )
-
-            st.caption("Backend dependency status is unavailable.")
-
-            backend_ready = False
-
-        try:
-            models_payload = (
-                get_model_status()
-            )
-
-            st.subheader(
-                "Ollama Models"
-            )
-
-            for model in (
-                models_payload.get(
-                    "models",
-                    [],
-                )
-            ):
-                if not isinstance(
-                    model,
-                    dict,
-                ):
-                    continue
-
-                installed = model.get(
-                    "installed",
-                    False,
-                )
-
-                model_name = model.get(
-                    "name",
-                    "unknown",
-                )
-
-                icon = (
-                    "✅"
-                    if installed
-                    else "❌"
-                )
-
-                st.markdown(
-                    f"{icon} `{model_name}`"
-                )
-
-        except Exception:
-            st.warning(
-                "Model status is unavailable."
-            )
-
-        st.subheader(
-            "Architecture"
-        )
-
-        st.markdown(
-            """
-1. Streamlit frontend
-2. FastAPI backend
-3. LangGraph orchestration
-4. Five analytical agents
-5. Read-only SQLite
-6. Local Ollama models
-            """
-        )
-
-        st.caption(
-            f"API: {FASTAPI_BASE_URL}"
-        )
+        if st.button("Log out", use_container_width=True):
+            logout()
 
         st.divider()
+        st.subheader("Recent chats")
+        try:
+            history_payload = api_get(HISTORY_ENDPOINT)
+            items = history_payload.get("items", [])
+            st.session_state["history_items"] = (
+                items if isinstance(items, list) else []
+            )
+        except AuthenticationExpiredError:
+            st.rerun()
+        except Exception:
+            st.caption("Recent conversations are temporarily unavailable.")
+            items = st.session_state.get("history_items", [])
 
-        include_details = st.checkbox(
+        items = st.session_state.get("history_items", [])
+        if isinstance(items, list) and items:
+            labels = {
+                item["history_id"]: (
+                    f"{item.get('question', 'Conversation')[:55]} "
+                    f"· {item.get('status', '')}"
+                )
+                for item in items
+                if isinstance(item, dict)
+                and isinstance(item.get("history_id"), str)
+            }
+            if labels:
+                selected_id = st.selectbox(
+                    "Conversations",
+                    options=list(labels),
+                    format_func=lambda value: labels[value],
+                    key="history_selector",
+                    label_visibility="collapsed",
+                )
+                if st.button("Reopen conversation", use_container_width=True):
+                    try:
+                        record = api_get(
+                            f"{HISTORY_ENDPOINT}/{quote(selected_id, safe='')}"
+                        )
+                        st.session_state["api_response"] = record.get("response")
+                        st.session_state["last_question"] = record.get(
+                            "question",
+                            "",
+                        )
+                        st.session_state["selected_history_id"] = selected_id
+                        st.rerun()
+                    except AuthenticationExpiredError:
+                        st.rerun()
+                    except Exception:
+                        st.error("This conversation could not be reopened.")
+
+        if st.button("Clear history", use_container_width=True):
+            try:
+                response = requests.delete(
+                    HISTORY_ENDPOINT,
+                    timeout=API_CONNECTION_TIMEOUT_SECONDS,
+                    headers=_request_headers(),
+                )
+                _handle_api_auth_error(response)
+                response.raise_for_status()
+                st.session_state["history_items"] = []
+                st.session_state["api_response"] = None
+                st.session_state["last_question"] = ""
+                st.rerun()
+            except AuthenticationExpiredError:
+                st.rerun()
+            except Exception:
+                st.error("History could not be cleared.")
+
+        st.divider()
+        st.session_state["include_technical_details"] = st.checkbox(
             "Include technical details",
-            value=st.session_state[
-                "include_technical_details"
-            ],
-            help=(
-                "Shows intent, plan, generated SQL, "
-                "and execution trace."
-            ),
+            value=bool(st.session_state.get("include_technical_details", False)),
+            help="Optional intent and plan details. Generated SQL is shown separately.",
         )
 
-        st.session_state[
-            "include_technical_details"
-        ] = include_details
 
-        if st.button(
-            "Clear current result",
+def display_login() -> None:
+    st.title("Sign in")
+    st.write("Sign in to access your analytics workspace and conversation history.")
+    with st.form("login_form", clear_on_submit=True):
+        username_or_email = st.text_input("Username or email")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button(
+            "Sign in",
+            type="primary",
             use_container_width=True,
-        ):
-            st.session_state[
-                "api_response"
-            ] = None
-
-            st.session_state[
-                "api_error"
-            ] = None
-
-            st.session_state[
-                "last_question"
-            ] = ""
-
-            st.rerun()
-
-        return backend_ready
+        )
+    if not submitted:
+        return
+    try:
+        payload = authenticate(username_or_email.strip(), password)
+        st.session_state["access_token"] = payload["access_token"]
+        st.session_state["signed_in_user"] = payload["user"]
+        st.session_state["api_error"] = None
+        st.rerun()
+    except ValueError as exc:
+        st.error(str(exc))
+    except Exception:
+        st.error("Sign-in is unavailable. Please try again.")
 
 
 # ---------------------------------------------------------------------
@@ -2140,6 +2127,10 @@ def main() -> None:
 
     initialize_session_state()
 
+    if not isinstance(st.session_state.get("access_token"), str):
+        display_login()
+        return
+
     st.title(
         "Multi-Agent Data Analytics System"
     )
@@ -2151,14 +2142,7 @@ def main() -> None:
         "the read-only Northwind database."
     )
 
-    backend_ready = display_sidebar()
-
-    if not backend_ready:
-        st.warning(
-            "Start the FastAPI backend and confirm "
-            "all dependencies are ready before "
-            "submitting a question."
-        )
+    display_sidebar()
 
     with st.form(
         "business_question_form",
@@ -2178,7 +2162,6 @@ def main() -> None:
             "Analyze Data",
             type="primary",
             use_container_width=True,
-            disabled=not backend_ready,
         )
 
     if submitted:
@@ -2232,6 +2215,8 @@ def main() -> None:
                         expanded=False,
                     )
 
+                except AuthenticationExpiredError:
+                    st.rerun()
                 except Exception:
                     st.session_state[
                         "api_error"

@@ -73,7 +73,14 @@ def test_clarification_resumes_same_checkpoint_and_returns_to_intent() -> None:
 
     paused_state = graph.invoke(initial_state, config=config)
     assert paused_state["workflow_status"] == "clarification_required"
-    assert paused_state["__interrupt__"]
+    paused_snapshot = graph.get_state(config)
+    assert paused_snapshot.next == ("clarification",)
+    assert any(
+        interrupt.value.get("question")
+        == "Which metric and grouping?"
+        for task in paused_snapshot.tasks
+        for interrupt in task.interrupts
+    )
 
     resumed_state = graph.invoke(
         Command(resume="Revenue by month."),

@@ -1,12 +1,8 @@
 """
 FastAPI backend for the Multi-Agent Data Analytics System.
 
-Endpoints:
-
-GET  /health
-GET  /ready
-GET  /api/v1/models
-POST /api/v1/analytics/query
+Endpoints include public process health, authenticated readiness/model
+status, login, analytics, and user-scoped history.
 
 The analytics endpoint executes the complete LangGraph workflow:
 
@@ -19,16 +15,8 @@ The analytics endpoint executes the complete LangGraph workflow:
 
 The backend returns structured Pydantic responses for Streamlit.
 
-Current version:
-    Local development API.
-
-Future security additions:
-    - Authentication
-    - RBAC
-    - Prompt-injection protection
-    - Rate limiting
-    - Secure audit logging
-    - MCP tool permissions
+Authentication, input/output security, and policy-validated MCP tools
+are enforced by the current API.
 """
 
 import asyncio
@@ -63,14 +51,31 @@ from api.dependencies import (
     get_services,
     get_settings,
 )
+from api.auth import (
+    AuthenticatedUser,
+    authenticate_user,
+    create_access_token,
+    require_current_user,
+)
+from api.history import (
+    clear_history as clear_history_store,
+    get_history,
+    list_history,
+    save_history,
+)
 from mcp_layer.client import InternalMCPClient
 from api.schemas import (
     AnalyticsQueryRequest,
     AnalyticsQueryResponse,
     APIErrorDetail,
     ChartResponse,
+    AuthenticatedUserResponse,
     HealthResponse,
+    HistoryListResponse,
+    HistoryRecordResponse,
     IntentSummaryResponse,
+    LoginRequest,
+    LoginResponse,
     ModelStatusResponse,
     ModelsResponse,
     OutputQualityResponse,
@@ -1559,6 +1564,12 @@ def build_completed_response(
         )
     ]
 
+    executed_query = state.get("query_result")
+    generated_sql = (
+        executed_query.query
+        if isinstance(executed_query, QueryExecutionResult)
+        else None
+    )
     output_guard_result = state.get(
         "output_guard_result"
     )
@@ -1605,6 +1616,7 @@ def build_completed_response(
         ),
         clarification_required=False,
         clarification_question=None,
+        thread_id=state.get("thread_id"),
         execution_trace=build_execution_trace(state),
         business_summary=(
             business_summary.strip()
@@ -1623,6 +1635,7 @@ def build_completed_response(
         ),
         recommendations=recommendations,
         chart=chart_response,
+        generated_sql=generated_sql,
         query_result=(
             build_sanitized_query_result_response(
                 query_payload
@@ -2081,6 +2094,50 @@ async def health() -> HealthResponse:
     )
 
 
+@app.post(
+    "/api/v1/auth/login",
+    response_model=LoginResponse,
+    tags=["Authentication"],
+    summary="Authenticate a user and issue a signed access token",
+)
+async def login(request_body: LoginRequest) -> LoginResponse:
+    user = authenticate_user(
+        request_body.username_or_email,
+        request_body.password,
+    )
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Username/email or password is incorrect.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token, expires_in = create_access_token(user)
+    return LoginResponse(
+        access_token=token,
+        expires_in=expires_in,
+        user=AuthenticatedUserResponse(
+            user_id=user.user_id,
+            username=user.username,
+            email=user.email,
+        ),
+    )
+
+
+@app.get(
+    "/api/v1/auth/me",
+    response_model=AuthenticatedUserResponse,
+    tags=["Authentication"],
+)
+async def get_current_user_profile(
+    current_user: AuthenticatedUser = Depends(require_current_user),
+) -> AuthenticatedUserResponse:
+    return AuthenticatedUserResponse(
+        user_id=current_user.user_id,
+        username=current_user.username,
+        email=current_user.email,
+    )
+
+
 @app.get(
     "/ready",
     response_model=ReadinessResponse,
@@ -2090,6 +2147,9 @@ async def health() -> HealthResponse:
 async def ready(
     services: AppServices = Depends(
         get_application_services
+    ),
+    current_user: AuthenticatedUser = Depends(
+        require_current_user
     ),
 ) -> ReadinessResponse:
     """
@@ -2159,6 +2219,9 @@ async def models(
     services: AppServices = Depends(
         get_application_services
     ),
+    current_user: AuthenticatedUser = Depends(
+        require_current_user
+    ),
 ) -> ModelsResponse:
     """
     Return installation status for required local models.
@@ -2222,6 +2285,9 @@ async def analytics_query(
     services: AppServices = Depends(
         get_application_services
     ),
+    current_user: AuthenticatedUser = Depends(
+        require_current_user
+    ),
 ) -> AnalyticsQueryResponse:
     """
     The endpoint returns HTTP 200 for controlled workflow outcomes:
@@ -2243,6 +2309,16 @@ Unexpected backend exceptions return HTTP 500.
     if resume_thread_id is not None:
         with services.clarification_lock:
             if resume_thread_id not in services.active_clarification_threads:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Clarification session was not found or has expired.",
+                )
+            if (
+                services.clarification_thread_owners.get(
+                    resume_thread_id
+                )
+                != current_user.user_id
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Clarification session was not found or has expired.",
@@ -2273,16 +2349,29 @@ Unexpected backend exceptions return HTTP 500.
                     services.active_clarification_threads.add(
                         final_thread_id
                     )
+                    services.clarification_thread_owners[
+                        final_thread_id
+                    ] = current_user.user_id
             elif resume_thread_id is not None:
                 services.active_clarification_threads.discard(
                     resume_thread_id
                 )
+                services.clarification_thread_owners.pop(
+                    resume_thread_id,
+                    None,
+                )
 
-        return convert_state_to_response(
+        response = convert_state_to_response(
             state=final_state,
             request_body=request_body,
             services=services,
         )
+        save_history(
+            database_path=get_settings().auth_database_path,
+            user_id=current_user.user_id,
+            response=response.model_dump(mode="json"),
+        )
+        return response
 
     except HTTPException:
         raise
@@ -2314,6 +2403,69 @@ Unexpected backend exceptions return HTTP 500.
                 services.resuming_clarification_threads.discard(
                     resume_thread_id
                 )
+
+
+@app.get(
+    "/api/v1/history",
+    response_model=HistoryListResponse,
+    tags=["History"],
+)
+async def recent_history(
+    current_user: AuthenticatedUser = Depends(require_current_user),
+) -> HistoryListResponse:
+    return HistoryListResponse(
+        items=list_history(
+            database_path=get_settings().auth_database_path,
+            user_id=current_user.user_id,
+        )
+    )
+
+
+@app.get(
+    "/api/v1/history/{history_id}",
+    response_model=HistoryRecordResponse,
+    tags=["History"],
+)
+async def reopen_history(
+    history_id: str,
+    current_user: AuthenticatedUser = Depends(require_current_user),
+) -> HistoryRecordResponse:
+    record = get_history(
+        database_path=get_settings().auth_database_path,
+        user_id=current_user.user_id,
+        history_id=history_id,
+    )
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation was not found.",
+        )
+    return HistoryRecordResponse.model_validate(record)
+
+
+@app.delete(
+    "/api/v1/history",
+    tags=["History"],
+)
+async def delete_recent_history(
+    current_user: AuthenticatedUser = Depends(require_current_user),
+    services: AppServices = Depends(get_application_services),
+) -> dict[str, int]:
+    deleted_count = clear_history_store(
+        database_path=get_settings().auth_database_path,
+        user_id=current_user.user_id,
+    )
+    with services.clarification_lock:
+        owned_threads = [
+            thread_id
+            for thread_id, owner_id
+            in services.clarification_thread_owners.items()
+            if owner_id == current_user.user_id
+        ]
+        for thread_id in owned_threads:
+            services.clarification_thread_owners.pop(thread_id, None)
+            services.active_clarification_threads.discard(thread_id)
+    return {"deleted_count": deleted_count}
 
 
 @app.get(

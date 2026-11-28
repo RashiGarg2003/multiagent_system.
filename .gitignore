@@ -3,3 +3,6 @@
 __pycache__/
 .venv/
 venv/
+data/auth.sqlite3
+data/auth.sqlite3-shm
+data/auth.sqlite3-wal

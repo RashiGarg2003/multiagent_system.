@@ -40,8 +40,13 @@ DEFAULT_OLLAMA_DIRECTORY = Path(
 
 DEFAULT_DATABASE_PATH = (
     PROJECT_ROOT
-    / "database"
+    / "data"
     / "northwind.db"
+)
+DEFAULT_AUTH_DATABASE_PATH = (
+    PROJECT_ROOT
+    / "data"
+    / "auth.sqlite3"
 )
 
 DEFAULT_OLLAMA_HOST = (
@@ -52,6 +57,13 @@ DEFAULT_REQUIRED_MODELS = (
     "llama3.2:latest",
     "sqlcoder:latest",
 )
+
+
+def _resolve_project_path(value: str | Path) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path.resolve()
 
 
 @dataclass(frozen=True)
@@ -71,6 +83,7 @@ class APISettings:
     required_models: tuple[str, ...]
 
     database_path: Path
+    auth_database_path: Path
 
     maximum_result_rows: int
     maximum_sql_retries: int
@@ -109,6 +122,10 @@ class AppServices:
     mcp_client: InternalMCPClient | None = None
     active_clarification_threads: set[str] = field(
         default_factory=set
+    )
+    clarification_thread_owners: dict[str, str] = field(
+        default_factory=dict,
+        repr=False,
     )
     resuming_clarification_threads: set[str] = field(
         default_factory=set
@@ -290,23 +307,21 @@ def get_settings() -> APISettings:
     Environment variables override the local defaults.
     """
 
-    ollama_directory = Path(
+    ollama_directory = _resolve_project_path(
         os.getenv(
             "OLLAMA_DIRECTORY",
-            str(
-                DEFAULT_OLLAMA_DIRECTORY
-            ),
+            str(DEFAULT_OLLAMA_DIRECTORY),
         )
-    ).expanduser().resolve()
-
-    database_path = Path(
+    )
+    database_path = _resolve_project_path(
+        os.getenv("DATABASE_PATH", str(DEFAULT_DATABASE_PATH))
+    )
+    auth_database_path = _resolve_project_path(
         os.getenv(
-            "DATABASE_PATH",
-            str(
-                DEFAULT_DATABASE_PATH
-            ),
+            "AUTH_DATABASE_PATH",
+            str(DEFAULT_AUTH_DATABASE_PATH),
         )
-    ).expanduser().resolve()
+    )
 
     ollama_host = os.getenv(
         "OLLAMA_HOST",
@@ -341,6 +356,7 @@ def get_settings() -> APISettings:
         ollama_host=ollama_host,
         required_models=required_models,
         database_path=database_path,
+        auth_database_path=auth_database_path,
         maximum_result_rows=(
             _parse_integer(
                 variable_name=(

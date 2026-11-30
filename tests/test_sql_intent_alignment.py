@@ -170,6 +170,51 @@ def test_monthly_trend_does_not_require_a_date_filter():
     assert outcome.success is True, outcome.validation_errors
 
 
+def test_annual_order_count_matches_clarified_intent():
+    intent = IntentResult(
+        original_question="Show the number of orders by year.",
+        rewritten_question="Count orders for each year.",
+        analysis_type="trend_analysis",
+        metrics=["number of orders"],
+        dimensions=["year"],
+        filters=[],
+        time_period=TimePeriod(granularity="year"),
+        sort_order="ascending",
+        limit=None,
+    )
+    plan = AnalysisPlan(
+        objective="Count orders by year.",
+        strategy="Group orders by their order date year.",
+        steps=[
+            PlanStep(
+                step_id=1,
+                title="Count orders by year",
+                description="Group orders by their order date year.",
+                step_type="trend_analysis",
+                required_metrics=["number of orders"],
+                required_dimensions=["year"],
+                requires_sql=True,
+                expected_output="Order counts grouped by year.",
+            )
+        ],
+    )
+    sql = """
+    SELECT strftime('%Y', OrderDate) AS year,
+           COUNT(*) AS order_count
+    FROM Orders
+    GROUP BY strftime('%Y', OrderDate)
+    ORDER BY year ASC
+    """
+
+    outcome = build_tool().validate_and_execute(
+        sql,
+        intent=intent,
+        plan=plan,
+    )
+
+    assert outcome.success is True, outcome.validation_errors
+
+
 def test_retry_uses_alignment_feedback_instead_of_repeating_schema_fallback():
     schema = """
 TABLE: Products

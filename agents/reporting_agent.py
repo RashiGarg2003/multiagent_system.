@@ -181,8 +181,13 @@ Evidence rules:
 - Recommendations must connect directly to a finding or possible driver.
 - Avoid vague recommendations such as "improve performance".
 - Recommendations must state a specific business action.
+- For non-empty results, aim for 3 distinct recommendations when each can be
+  tied to the evidence. Include an action and rationale for every
+  recommendation; if fewer are supportable, do not pad with generic advice.
 - Do not recommend irreversible actions based on limited evidence.
 - Include relevant limitations from the Analysis Agent.
+- Include at least 2 specific limitations when supported, covering result
+  scope and evidence constraints. Do not invent missing-data conditions.
 - Mention truncation when the query result is truncated.
 
 Chart rules:
@@ -356,13 +361,17 @@ Requirements:
 1. The business summary must directly answer the business question.
 2. Key findings must come from AnalysisResult.
 3. Root-cause indicators must remain cautious and evidence-based.
-4. Recommendations must be linked to findings or possible drivers.
-5. Recommend only one chart specification.
-6. Chart columns must exactly match available query-result columns.
-7. Preserve all important analysis limitations.
-8. Do not generate SQL.
-9. Do not invent values.
-10. Return only JSON matching the FinalReport schema.
+4. Aim for 3 distinct, actionable recommendations when supported by the
+   findings; include evidence-based rationale and priority for each.
+   Return fewer rather than adding generic or unsupported advice.
+5. Include at least 2 specific limitations when supported by the query scope
+   and analysis evidence; do not repeat the same limitation.
+6. Recommend only one chart specification.
+7. Chart columns must exactly match available query-result columns.
+8. Preserve all important analysis limitations.
+9. Do not generate SQL.
+10. Do not invent values.
+11. Return only JSON matching the FinalReport schema.
 {regeneration_guidance}
 """.strip()
 
@@ -538,12 +547,11 @@ Requirements:
     def _add_missing_limitations(
         self,
         report: FinalReport,
+        intent: IntentResult,
         analysis_result: AnalysisResult,
         query_result: QueryExecutionResult,
     ) -> FinalReport:
-        """
-        Preserve Analysis Agent limitations and truncation warnings.
-        """
+        """Preserve analysis limits and add verifiable query-scope limits."""
 
         existing_limitations = {
             limitation.strip().lower()
@@ -568,6 +576,19 @@ Requirements:
                 existing_limitations.add(
                     normalized_limitation
                 )
+
+        if (
+            intent.analysis_type == "ranking"
+            and intent.limit is not None
+            and query_result.row_count >= intent.limit
+        ):
+            ranking_limitation = (
+                f"The ranking is limited to the top {intent.limit} returned "
+                "rows and does not describe lower-ranked records."
+            )
+            if ranking_limitation.lower() not in existing_limitations:
+                report.limitations.append(ranking_limitation)
+                existing_limitations.add(ranking_limitation.lower())
 
         if query_result.truncated:
             truncation_message = (
@@ -722,6 +743,7 @@ Requirements:
 
         report = self._add_missing_limitations(
             report=report,
+            intent=intent,
             analysis_result=analysis_result,
             query_result=query_result,
         )

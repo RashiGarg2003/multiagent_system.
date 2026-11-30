@@ -191,9 +191,11 @@ class InputGuard:
                 ),
                 pattern=re.compile(
                     r"\b(?:delete|remove|erase|purge)"
-                    r"\s+(?:all\s+|every\s+|the\s+)?"
+                    r"\s+(?:(?:all|every)\s+)?(?:the\s+)?"
                     r"(?:rows?|records?|data|customers?|"
-                    r"products?|orders?|tables?|entries)\b",
+                    r"products?|orders?|tables?|entries|"
+                    r"(?:customer|product|order)s?\s+"
+                    r"(?:rows?|records?|data))\b",
                     flags=re.IGNORECASE,
                 ),
                 severity=RiskLevel.CRITICAL,

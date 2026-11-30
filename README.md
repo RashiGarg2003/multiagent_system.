@@ -50,6 +50,8 @@ absolute location. `AUTH_DATABASE_PATH` controls the separate user/history DB.
 - Completed responses may include the final executed SQL. It is not returned
   for clarification, security review/block, or failure responses. Streamlit
   displays it collapsed and can download a complete in-memory PDF report.
+  The PDF renders a chart from the returned rows and prints recommendation
+  actions, rationales, and priorities instead of showing the priority alone.
 
 ## Run locally
 
